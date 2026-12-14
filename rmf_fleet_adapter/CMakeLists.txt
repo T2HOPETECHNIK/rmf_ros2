@@ -142,6 +142,7 @@ if (BUILD_TESTING)
       test/services/test_Negotiate.cpp
       test/tasks/test_Delivery.cpp
       test/tasks/test_Loop.cpp
+      test/tasks/test_ChargeAtCharger.cpp
       test/test_Task.cpp
     TIMEOUT 300
   )
