@@ -1945,11 +1945,11 @@ void TaskManager::retreat_to_charger()
   if (!_travel_estimator)
     return;
 
-  {
-    std::lock_guard<std::recursive_mutex> guard(_mutex);
-    if (_active_task || !_queue.empty())
-      return;
-  }
+  // Keep the idle check and insertion atomic, including consecutive timer ticks.
+  std::lock_guard<std::recursive_mutex> guard(_mutex);
+  if (_active_task || _emergency_active || !_queue.empty()
+    || !_direct_queue.empty())
+    return;
 
   const auto task_planner = _context->task_planner();
   if (!task_planner)
@@ -1958,11 +1958,44 @@ void TaskManager::retreat_to_charger()
   if (!task_planner->configuration().constraints().drain_battery())
     return;
 
-  const auto current_state = expected_finish_state();
+  // Use the reported position and battery for recovery, not a task prediction.
+  const auto current_state = _context->make_get_state()().time(_context->now());
   const auto charging_waypoint =
     current_state.dedicated_charging_waypoint().value();
   if (current_state.waypoint() == charging_waypoint)
+  {
+    const auto& config = task_planner->configuration();
+    const auto& constraints = config.constraints();
+    const double battery_soc = _context->current_battery_soc();
+    const double target_soc = constraints.recharge_soc();
+    if (_context->is_charging()
+      || !_context->commission().is_performing_idle_behavior()
+      || battery_soc > constraints.threshold_soc()
+      || battery_soc >= target_soc)
+      return;
+
+    // Being at the charging waypoint does not mean a charging task is active.
+    // No journey is needed here, so do not reject recovery because the normal
+    // travel estimate cannot keep the battery above the operating threshold.
+    const auto now = current_state.time().value();
+    const auto& battery = config.parameters().battery_system();
+    const auto charge_duration = rmf_traffic::time::from_seconds(
+      3600.0 * (target_soc - battery_soc) * battery.capacity()
+      / battery.charging_current());
+    auto finish_state = current_state;
+    finish_state.battery_soc(target_soc).time(now + charge_duration);
+    const auto request = rmf_task::requests::ChargeBattery::make(
+      now, _context->requester_id(), now, nullptr, true);
+    _direct_queue.insert(DirectAssignment{
+      _next_sequence_number++, Assignment(request, finish_state, now)});
+
+    RCLCPP_INFO(
+      _context->node()->get_logger(),
+      "Initiating charging for idle robot [%s] already at its charger "
+      "with battery state of charge [%f]",
+      _context->name().c_str(), battery_soc);
     return;
+  }
 
   const auto& constraints = task_planner->configuration().constraints();
   const double threshold_soc = constraints.threshold_soc();
